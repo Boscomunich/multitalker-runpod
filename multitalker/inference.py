@@ -4,12 +4,13 @@ import logging
 import math
 import time
 import wave
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from multitalker_transcript_config import MultitalkerTranscriptionConfig
-from streaming_audio import PCMFeatureBuffer, step_size
+from .multitalker_transcript_config import MultitalkerTranscriptionConfig
+from .streaming_audio import PCMFeatureBuffer, step_size
 
 LOGGER = logging.getLogger(__name__)
 ASR_MODEL_NAME = "nvidia/multitalker-parakeet-streaming-0.6b-v1"
@@ -92,56 +93,113 @@ class InferenceService:
         self._require_ready()
         return StreamingSession(self)
 
-    def transcribe_file(self, audio_path: Path) -> InferenceResult:
+    def recording_steps(self, audio_path: Path) -> Iterator[InferenceResult | None]:
         self._require_ready()
         import torch
-        from nemo.collections.asr.parts.utils.multispk_transcribe_utils import SpeakerTaggedASR
-        from nemo.collections.asr.parts.utils.streaming_utils import CacheAwareStreamingAudioBuffer
 
         started = time.perf_counter()
-        cfg = build_config(str(self.device), str(audio_path), self.max_speakers)
-        cfg.pad_and_drop_preencoded = self.cfg.pad_and_drop_preencoded
         with wave.open(str(audio_path), "rb") as audio_file:
             duration = audio_file.getnframes() / audio_file.getframerate()
         with torch.inference_mode():
-            buffer = CacheAwareStreamingAudioBuffer(
-                model=self.asr_model, online_normalization=False,
-                pad_and_drop_preencoded=cfg.pad_and_drop_preencoded)
-            buffer.append_audio_file(audio_filepath=str(audio_path), stream_id=-1)
-            streamer = SpeakerTaggedASR(cfg, self.asr_model, self.diar_model)
-            right_context = cfg.diar_right_context * self.diar_model.encoder.subsampling_factor
-            for step, (audio, lengths, diar_audio, diar_lengths) in enumerate(
-                    buffer.iter_with_right_context(right_context)):
-                drop = (0 if step == 0 and not cfg.pad_and_drop_preencoded else
-                        self.asr_model.encoder.streaming_cfg.drop_extra_pre_encoded)
-                streamer.perform_parallel_streaming_stt_spk(
-                    step_num=step, chunk_audio=audio, chunk_lengths=lengths,
-                    diar_chunk_audio=diar_audio, diar_chunk_lengths=diar_lengths,
-                    is_buffer_empty=buffer.is_buffer_empty(), drop_extra_pre_encoded=drop)
-            # NeMo returns a flat SegLST list, not one nested list per sample.
-            raw = streamer.generate_seglst_dicts_from_parallel_streaming(
-                samples=[{"audio_filepath": str(audio_path)}])
-            segments = normalize_segments(raw, duration)
-        return InferenceResult(segments, duration, time.perf_counter() - started)
+            session = ModelSession(self, str(audio_path))
+            session.buffer.append_audio_file(audio_filepath=str(audio_path), stream_id=-1)
+
+        # Never suspend inside inference_mode. Each worker has its own torch context.
+        elapsed = time.perf_counter() - started
+        while True:
+            yield None
+            started = time.perf_counter()
+            with torch.inference_mode():
+                complete = session._drain(final=True, max_steps=4)
+                if complete:
+                    segments = session.result(str(audio_path), duration)
+            elapsed += time.perf_counter() - started
+            if complete:
+                yield InferenceResult(segments, duration, elapsed)
+                return
 
     def _require_ready(self) -> None:
         if not self.ready:
             raise RuntimeError("Inference models are not initialized")
 
 
-class StreamingSession:
-    def __init__(self, service: InferenceService) -> None:
+class ModelSession:
+    def __init__(self, service: InferenceService, audio_path: str | None = None) -> None:
         from nemo.collections.asr.parts.utils.multispk_transcribe_utils import SpeakerTaggedASR
         from nemo.collections.asr.parts.utils.streaming_utils import CacheAwareStreamingAudioBuffer
 
         self.service = service
-        self.cfg = build_config(str(service.device), max_speakers=service.max_speakers)
+        self.cfg = build_config(str(service.device), audio_path, service.max_speakers)
         self.cfg.pad_and_drop_preencoded = service.cfg.pad_and_drop_preencoded
         # Normalize model-sized feature views, never individual network packets.
         self.buffer = CacheAwareStreamingAudioBuffer(
-            model=service.asr_model, online_normalization=True,
+            model=service.asr_model, online_normalization=audio_path is None,
             pad_and_drop_preencoded=self.cfg.pad_and_drop_preencoded)
         self.streamer = SpeakerTaggedASR(self.cfg, service.asr_model, service.diar_model)
+        self.step = 0
+
+    def required_frames(self) -> int:
+        first = self.step == 0 and not self.cfg.pad_and_drop_preencoded
+        right = self.cfg.diar_right_context * self.service.diar_model.encoder.subsampling_factor
+        return step_size(self.buffer.streaming_cfg.chunk_size, first) + right
+
+    def result(self, filename: str, duration: float) -> list[dict[str, Any]]:
+        if not self.step:
+            return []
+        raw = self.streamer.generate_seglst_dicts_from_parallel_streaming(
+            samples=[{"audio_filepath": filename}])
+        return normalize_segments(raw, duration)
+
+    def _drain(self, final: bool, max_steps: int | None = None) -> bool:
+        import torch
+
+        if self.buffer.buffer is None:
+            return True
+        # One stream per buffer, so shape gives the length without a CUDA sync.
+        valid_end = self.buffer.buffer.size(-1)
+        initial_step = self.step
+        cfg = self.buffer.streaming_cfg
+        right_context = self.cfg.diar_right_context * self.service.diar_model.encoder.subsampling_factor
+        while self.buffer.buffer_idx < valid_end:
+            first = self.step == 0 and not self.cfg.pad_and_drop_preencoded
+            if max_steps is not None and self.step - initial_step >= max_steps:
+                return False
+            available = valid_end - self.buffer.buffer_idx
+            if not final and available < self.required_frames():
+                break
+            if final and self.buffer.sampling_frames is not None:
+                minimum = step_size(self.buffer.sampling_frames, self.step == 0)
+                missing = minimum - available
+                if missing > 0:
+                    self.buffer.buffer = torch.nn.functional.pad(self.buffer.buffer, (0, missing))
+                    self.buffer.streams_length += missing
+            item = next(self.buffer.iter_with_right_context(right_context), None)
+            if item is None:
+                raise RuntimeError("NeMo did not consume the prepared audio block")
+            audio, lengths, diar_audio, diar_lengths = item
+            drop = (0 if first else
+                    self.service.asr_model.encoder.streaming_cfg.drop_extra_pre_encoded)
+            self.streamer.perform_parallel_streaming_stt_spk(
+                step_num=self.step, chunk_audio=audio, chunk_lengths=lengths,
+                diar_chunk_audio=diar_audio, diar_chunk_lengths=diar_lengths,
+                is_buffer_empty=final and self.buffer.buffer_idx >= valid_end,
+                drop_extra_pre_encoded=drop)
+            self.step += 1
+        if not final:
+            # NeMo's simulation buffer retains the whole feature history by
+            # default. Keep only the pre-encoder cache and unprocessed features.
+            keep = max(1, step_size(cfg.pre_encode_cache_size, False))
+            discard = max(0, self.buffer.buffer_idx - keep)
+            if discard:
+                self.buffer.buffer = self.buffer.buffer[:, :, discard:].clone()
+                self.buffer.buffer_idx -= discard
+                self.buffer.streams_length -= discard
+        return self.buffer.buffer_idx >= valid_end if final else False
+
+
+class StreamingSession(ModelSession):
+    def __init__(self, service: InferenceService) -> None:
+        super().__init__(service)
         preprocessor = service.asr_model.cfg.preprocessor
         if preprocessor.get("exact_pad", False):
             raise ValueError("The streaming frontend requires centered STFT padding")
@@ -149,7 +207,7 @@ class StreamingSession:
         window = round(preprocessor.window_size * SAMPLE_RATE)
         n_fft = preprocessor.get("n_fft") or 2 ** math.ceil(math.log2(window))
         self.pcm = PCMFeatureBuffer(hop, n_fft // 2)
-        self.step = 0
+        self.partial: list[dict[str, Any]] = []
         self.closed = False
         self.final_segments: list[dict[str, Any]] | None = None
 
@@ -158,11 +216,20 @@ class StreamingSession:
             raise RuntimeError("Stream is closed")
         import torch
 
+        self.pcm.append(pcm_s16le)
+        # Wait for enough real samples to run the next model step. This avoids
+        # repeated STFT work and rebuilding the transcript on every small packet.
+        pending = self.pcm.total_samples - self.pcm.emitted_end * self.pcm.hop
+        buffered = (self.buffer.buffer.size(-1) - self.buffer.buffer_idx
+                    if self.buffer.buffer is not None else 0)
+        needed = self.required_frames() - buffered
+        if pending < needed * self.pcm.hop + self.pcm.context_samples:
+            return self.partial
         with torch.inference_mode():
-            self.pcm.append(pcm_s16le)
             self._append_features()
             self._drain(final=False)
-        return self._segments()
+        self.partial = self._segments()
+        return self.partial
 
     def _append_features(self, final: bool = False) -> None:
         import numpy as np
@@ -183,48 +250,6 @@ class StreamingSession:
             fresh, stream_id=-1 if self.buffer.buffer is None else 0)
         self.pcm.commit(window)
 
-    def _drain(self, final: bool) -> None:
-        import torch
-
-        if self.buffer.buffer is None:
-            return
-        valid_end = int(self.buffer.streams_length[0])
-        cfg = self.buffer.streaming_cfg
-        right_context = self.cfg.diar_right_context * self.service.diar_model.encoder.subsampling_factor
-        while self.buffer.buffer_idx < valid_end:
-            first = self.step == 0 and not self.cfg.pad_and_drop_preencoded
-            required = step_size(cfg.chunk_size, first) + right_context
-            available = valid_end - self.buffer.buffer_idx
-            if not final and available < required:
-                break
-            if final and self.buffer.sampling_frames is not None:
-                minimum = step_size(self.buffer.sampling_frames, self.step == 0)
-                missing = minimum - available
-                if missing > 0:
-                    self.buffer.buffer = torch.nn.functional.pad(self.buffer.buffer, (0, missing))
-                    self.buffer.streams_length += missing
-            item = next(self.buffer.iter_with_right_context(right_context), None)
-            if item is None:
-                break
-            audio, lengths, diar_audio, diar_lengths = item
-            drop = (0 if first else
-                    self.service.asr_model.encoder.streaming_cfg.drop_extra_pre_encoded)
-            self.streamer.perform_parallel_streaming_stt_spk(
-                step_num=self.step, chunk_audio=audio, chunk_lengths=lengths,
-                diar_chunk_audio=diar_audio, diar_chunk_lengths=diar_lengths,
-                is_buffer_empty=final and self.buffer.buffer_idx >= valid_end,
-                drop_extra_pre_encoded=drop)
-            self.step += 1
-        if not final:
-            # NeMo's simulation buffer retains the whole feature history by
-            # default. Keep only the pre-encoder cache and unprocessed features.
-            keep = max(1, step_size(cfg.pre_encode_cache_size, False))
-            discard = max(0, self.buffer.buffer_idx - keep)
-            if discard:
-                self.buffer.buffer = self.buffer.buffer[:, :, discard:].clone()
-                self.buffer.buffer_idx -= discard
-                self.buffer.streams_length -= discard
-
     def _segments(self) -> list[dict[str, Any]]:
         if self.step == 0:
             return []
@@ -241,9 +266,7 @@ class StreamingSession:
         with torch.inference_mode():
             self._append_features(final=True)
             self._drain(final=True)
-            raw = (self.streamer.generate_seglst_dicts_from_parallel_streaming(
-                samples=[{"audio_filepath": "streaming_session.wav"}]) if self.step else [])
-            self.final_segments = normalize_segments(raw, self.pcm.total_samples / SAMPLE_RATE)
+            self.final_segments = self.result("streaming_session.wav", self.pcm.total_samples / SAMPLE_RATE)
         return self.final_segments
 
     def close(self) -> None:

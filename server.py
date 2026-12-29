@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import hmac
-import json
 import logging
 import math
 import os
@@ -19,7 +18,8 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, File, Header, HTTPException, Response, UploadFile, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
-from inference import InferenceService
+from multitalker.inference import InferenceResult, InferenceService
+from multitalker.protocol import StreamProtocolError, parse_control, wire_segments
 
 load_dotenv(Path(__file__).with_name(".env"), override=False)
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
@@ -28,13 +28,14 @@ MAX_UPLOAD = int(os.getenv("MAX_UPLOAD_MB", "100")) * 1024 * 1024
 MAX_BUFFER = int(os.getenv("MAX_STREAM_BUFFER_BYTES", "960000"))
 MAX_CHUNK = int(os.getenv("MAX_STREAM_CHUNK_BYTES", "65536"))
 MAX_QUEUED_PACKETS = 512
-MAX_ACTIVE_STREAMS = int(os.getenv("MAX_ACTIVE_STREAMS", "1"))
+MAX_ACTIVE_STREAMS = int(os.getenv("MAX_ACTIVE_STREAMS", "2"))
 MAX_DURATION = float(os.getenv("MAX_AUDIO_DURATION_SECONDS", "3600"))
 START_TIMEOUT = float(os.getenv("STREAM_START_TIMEOUT_SECONDS", "10"))
 CONVERSION_TIMEOUT = float(os.getenv("CONVERSION_TIMEOUT_SECONDS", "60"))
 DEVICE = os.getenv("MODEL_DEVICE", "cuda")
 service = InferenceService(DEVICE, max_speakers=int(os.getenv("MAX_SPEAKERS", "2")))
 gpu_lock = asyncio.Semaphore(1)
+recording_lock = asyncio.Semaphore(1)
 active_streams = 0
 
 
@@ -154,6 +155,21 @@ async def convert_audio(source: Path, target: Path) -> None:
         raise HTTPException(status_code=413, detail="Audio duration limit exceeded")
 
 
+async def transcribe_recording(source: Path, target: Path) -> InferenceResult:
+    # Keep just one decoded recording and its feature tensor resident. Release
+    # the model between groups of steps so live sessions can take their turns.
+    async with recording_lock:
+        await convert_audio(source, target)
+        steps = service.recording_steps(target)
+        try:
+            while True:
+                result = await run_gpu(next, steps)
+                if result is not None:
+                    return result
+        finally:
+            steps.close()
+
+
 @app.post("/transcribe", response_model=TranscriptResponse)
 async def transcribe(file: UploadFile = File(...), authorization: str | None = Header(default=None)) -> TranscriptResponse:
     if not authorized(authorization):
@@ -177,8 +193,7 @@ async def transcribe(file: UploadFile = File(...), authorization: str | None = H
                     await run_thread(output.write, data)
             if not uploaded:
                 raise HTTPException(status_code=422, detail="Audio is empty")
-            await convert_audio(source, target)
-            result = await run_gpu(service.transcribe_file, target)
+            result = await transcribe_recording(source, target)
         except HTTPException:
             raise
         except TimeoutError as error:
@@ -190,42 +205,6 @@ async def transcribe(file: UploadFile = File(...), authorization: str | None = H
             await file.close()
     return TranscriptResponse(segments=result.segments, duration=result.duration,
                               processing_time=result.processing_time, rtf=result.rtf)
-
-
-class StreamProtocolError(Exception):
-    def __init__(self, code: str, message: str, close_code: int = 1003):
-        super().__init__(message)
-        self.code = code
-        self.close_code = close_code
-
-
-def parse_control(message: dict[str, Any]) -> dict[str, Any]:
-    if message["type"] == "websocket.disconnect":
-        raise WebSocketDisconnect(message.get("code", 1000))
-    text = message.get("text")
-    if not isinstance(text, str) or len(text.encode()) > 4096:
-        raise StreamProtocolError("invalid_control", "Expected a small JSON control message")
-    try:
-        value = json.loads(text)
-    except (ValueError, TypeError) as error:
-        raise StreamProtocolError("invalid_control", "Invalid control JSON") from error
-    if not isinstance(value, dict):
-        raise StreamProtocolError("invalid_control", "Control message must be an object")
-    return value
-
-
-def wire_segments(segments: list[dict[str, Any]], session_id: str, final: bool) -> list[dict[str, Any]]:
-    result = []
-    occurrences: dict[str, int] = {}
-    for segment in segments:
-        start_ms = round(segment["start"] * 1000)
-        key = f'{segment["speaker"]}:{start_ms}'
-        occurrence = occurrences.get(key, 0)
-        occurrences[key] = occurrence + 1
-        result.append({**segment, "id": f"{session_id}:{key}:{occurrence}",
-                       "startMs": start_ms, "endMs": round(segment["end"] * 1000),
-                       "isFinal": final})
-    return result
 
 
 @app.websocket("/stream")

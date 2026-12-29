@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 import server
-from inference import InferenceResult
+from multitalker.inference import InferenceResult
 
 START = {"type": "start", "sample_rate": 16000, "channels": 1,
          "encoding": "pcm_s16le"}
@@ -60,15 +60,16 @@ class FakeService:
         self.sessions.append(session)
         return session
 
-    def transcribe_file(self, path):
+    def recording_steps(self, path):
         assert Path(path).exists()
-        return InferenceResult([{"speaker": "speaker_0", "start": 0,
+        yield InferenceResult([{"speaker": "speaker_0", "start": 0,
                                  "end": 1, "text": "Hello"}], 2.0, 0.5)
 
 
 @pytest.fixture
 def api(monkeypatch):
     monkeypatch.setenv("MULTITALKER_API_KEY", "test")
+    monkeypatch.setattr(server, "MAX_ACTIVE_STREAMS", 1)
     fake = FakeService()
     monkeypatch.setattr(server, "service", fake)
     monkeypatch.setattr(server, "gpu_lock", asyncio.Semaphore(1))
@@ -302,3 +303,56 @@ def test_unknown_control_does_not_become_inference_error(api):
         begin(socket)
         socket.send_json({"type": "pause"})
         assert socket.receive_json()["code"] == "invalid_control"
+
+
+def test_two_streams_keep_audio_and_snapshots_separate(api, monkeypatch):
+    client, fake = api
+    monkeypatch.setattr(server, "MAX_ACTIVE_STREAMS", 2)
+    with client.websocket_connect("/stream", headers=AUTH) as first, \
+            client.websocket_connect("/stream", headers=AUTH) as second:
+        ids = [begin(socket)["session_id"] for socket in (first, second)]
+        assert ids[0] != ids[1]
+        with client.websocket_connect("/stream", headers=AUTH) as third:
+            assert begin(third)["code"] == "busy"
+        first.send_bytes(b"\x01\x00")
+        second.send_bytes(b"\x02\x00")
+        for index, socket in enumerate((first, second)):
+            interim = socket.receive_json()
+            assert interim["session_id"] == ids[index]
+            socket.send_json({"type": "stop"})
+            final = socket.receive_json()
+            assert final["session_id"] == ids[index] and final["final"]
+            assert final["segments"][0]["id"] == interim["segments"][0]["id"]
+            assert socket.receive_json()["type"] == "ended"
+    assert [session.chunks for session in fake.sessions] == [[b"\x01\x00"], [b"\x02\x00"]]
+
+
+def test_live_work_runs_between_recording_steps(monkeypatch):
+    entered = threading.Event()
+    release = threading.Event()
+    order = []
+
+    async def convert(*args):
+        pass
+
+    def steps(path):
+        order.append("start")
+        entered.set()
+        assert release.wait(3)
+        yield None
+        order.append("finish")
+        yield InferenceResult([], 1, 0.1)
+
+    async def run():
+        monkeypatch.setattr(server, "gpu_lock", asyncio.Semaphore(1))
+        monkeypatch.setattr(server, "convert_audio", convert)
+        monkeypatch.setattr(server.service, "recording_steps", steps)
+        recording = asyncio.create_task(server.transcribe_recording(Path("a"), Path("b")))
+        assert await asyncio.to_thread(entered.wait, 2)
+        live = asyncio.create_task(server.run_gpu(order.append, "live"))
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(recording, live)
+
+    asyncio.run(run())
+    assert order == ["start", "live", "finish"]

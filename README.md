@@ -61,7 +61,7 @@ The first message must arrive within `STREAM_START_TIMEOUT_SECONDS`. For compati
 
 Then send **raw binary mono PCM16 little-endian at 16,000 Hz**, with complete two-byte samples. Browser/NestJS 80 ms frames contain 2,560 bytes. There is no live resampling, MediaRecorder, or Base64 conversion in this service.
 
-PCM packet boundaries do not determine model steps. A bounded PCM window retains STFT context and generates each feature frame once. NeMo's `CacheAwareStreamingAudioBuffer` waits for full model-sized chunks, preserves pre-encoder context, and normalizes those feature views. Each connection has its own `SpeakerTaggedASR` cache. Partial model chunks are flushed only on stop; minimal model padding is excluded from output duration. Consumed feature history is trimmed.
+PCM packet boundaries do not determine model steps. A bounded PCM window retains STFT context. The server waits until enough samples are available for a model step before extracting features, then flushes the remainder on stop. NeMo's `CacheAwareStreamingAudioBuffer` waits for full model-sized chunks, preserves pre-encoder context, and normalizes those feature views. Each connection has its own `SpeakerTaggedASR` cache. Both live and recorded paths pad a short last block to the encoder minimum and clamp timestamps to the original duration. Consumed feature history is trimmed.
 
 Transcript messages contain a **complete current snapshot**, sent when text/timing changes:
 
@@ -94,18 +94,24 @@ Errors are `{"type":"error","code":"...","message":"..."}` followed by closure: 
 
 - `MAX_STREAM_BUFFER_BYTES=960000`: 30 seconds of pending PCM, including the packet executing inference. This is queue capacity, not a 30-second recording limit. Pending packets are also capped at 512 to bound queue metadata.
 - `MAX_STREAM_CHUNK_BYTES=65536`: maximum individual PCM packet. Keep Uvicorn's `--ws-max-size` at least this large; `--ws-max-queue 16` also bounds its transport queue.
-- `MAX_ACTIVE_STREAMS=1`: conservative default for session cache memory. Additional sessions receive `busy`; increase only after measuring GPU memory and inference throughput.
+- `MAX_ACTIVE_STREAMS=2` admits two live sessions by default. Additional sessions receive `busy`. Set this to 1 for a smaller GPU or increase it after measuring memory and latency with representative audio.
 - `MAX_SPEAKERS=2`: configurable from one to four.
 - `MAX_AUDIO_DURATION_SECONDS=3600`: maximum recorded/live audio duration, separate from queued buffer capacity.
 - `MAX_UPLOAD_MB=100`, `CONVERSION_TIMEOUT_SECONDS=60`, `STREAM_START_TIMEOUT_SECONDS=10`.
 
-GPU work is serialized across recorded and live requests. Long recorded jobs can delay streaming; use separate service instances for recorded/live traffic if that latency is unacceptable.
+One worker shares the models and serializes GPU calls. Each session owns its speaker and recognition state. One recording at a time proceeds through conversion and inference. A recording yields after whole-file feature extraction and every four model steps so pending live work can run. Initial feature extraction can still delay a stream. RTF excludes time waiting between turns.
 
-## PhysioAssistant integration boundary
+## PhysioAssistant integration
 
-This is a Pod HTTP/WebSocket service, not RunPod's serverless `/run` + `/status` job API. PhysioAssistant's current `RunpodRecordedProvider` calls the latter, and its live `createStream()` remains a stub. It therefore needs a Pod provider adapter before connecting to this service. Recorded requests must use multipart field `file`; live starts must translate `sampleRate` to `sample_rate`, and upstream `ready` to the frontend's `started` acknowledgement.
+The NestJS backend's `MultitalkerSpeechProvider` uses these routes directly. Configure the backend with `AUDIO_PROVIDER=gpu`, `MULTITALKER_BASE_URL=https://<POD_ID>-8000.proxy.runpod.net` and the same `MULTITALKER_API_KEY` as this service. Keep the key on the servers. The base URL excludes the route suffix.
 
-The NestJS gateway should forward transcript snapshots to the frontend and reconcile them by segment ID before persistence. It must also handle upstream errors/disconnects and wait for `ended` on stop. Disable PhysioAssistant's `AUDIO_STREAM_DISCARD` only once that adapter is connected. Keep the service API key in NestJS, never the browser.
+The provider posts multipart field `file` to `/transcribe` and opens `/stream` over WebSocket. It checks the session ID, consumes full snapshots and waits for the final snapshot before `ended`. Its current upload and response limits are 25 MiB and 4 MiB respectively. The default live handshake timeout is 10 seconds and the stop timeout is 60 seconds.
+
+## Layout
+
+- `server.py` contains the FastAPI entry point, upload handling and GPU scheduling.
+- `multitalker/` contains the model configuration, inference sessions, PCM buffering and WebSocket message helpers.
+- `tests/unit/` covers model and audio behavior. `tests/api/` covers HTTP, WebSocket and concurrency behavior.
 
 ## Verification
 

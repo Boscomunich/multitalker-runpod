@@ -1,9 +1,11 @@
 from contextlib import nullcontext
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from inference import StreamingSession
+from multitalker.inference import StreamingSession
 
 
 class Features:
@@ -133,7 +135,7 @@ def test_feature_buffer_does_not_grow_with_session_length(fake_torch):
 @pytest.fixture
 def nemo_contract(monkeypatch, fake_torch):
     import sys
-    import inference
+    from multitalker import inference
 
     np = pytest.importorskip("numpy")
 
@@ -256,15 +258,46 @@ def test_empty_stream_and_one_sample_flush(nemo_contract):
     short.close()
 
 
-def test_recorded_path_preserves_all_segments_and_silent_duration(nemo_contract, tmp_path):
+def test_recorded_path_preserves_all_segments_and_silent_duration(nemo_contract):
     import wave
     _, _, service = nemo_contract
-    path = tmp_path / "recorded.wav"
-    with wave.open(str(path), "wb") as audio:
-        audio.setnchannels(1)
-        audio.setsampwidth(2)
-        audio.setframerate(16000)
-        audio.writeframes(b"\x00\x00" * 32000)
-    result = service.transcribe_file(path)
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "recorded.wav"
+        with wave.open(str(path), "wb") as audio:
+            audio.setnchannels(1)
+            audio.setsampwidth(2)
+            audio.setframerate(16000)
+            audio.writeframes(b"\x00\x00" * 32000)
+        *pauses, result = service.recording_steps(path)
+    assert len(pauses) > 1 and all(pause is None for pause in pauses)
     assert [segment["text"] for segment in result.segments] == ["Hello.", "Knee pain."]
     assert result.duration == 2.0  # Last spoken word ends before the trailing silence.
+
+
+def test_short_recorded_tail_survives_a_pause_between_steps(fake_torch):
+    buffer = ModelBuffer(range(17))
+    buffer.sampling_frames = [4, 4]
+    session, calls = session_for(buffer)
+    assert not session._drain(final=True, max_steps=2)
+    assert session._drain(final=True, max_steps=2)
+    assert [call["step_num"] for call in calls] == [0, 1, 2]
+    assert [call["is_buffer_empty"] for call in calls] == [False, False, True]
+    assert calls[-1]["chunk_audio"] == [14, 15, 16, 0, 0, 0]
+
+
+def test_small_packets_preprocess_only_when_a_step_is_ready(nemo_contract, monkeypatch):
+    from unittest.mock import Mock
+
+    _, _, service = nemo_contract
+    session = service.new_stream()
+    preprocess = Mock(wraps=session.buffer.preprocess_audio)
+    monkeypatch.setattr(session.buffer, "preprocess_audio", preprocess)
+    for _ in range(14):
+        assert session.push(bytes(320)) == []
+    assert preprocess.call_count == 0
+    assert session.push(bytes(320))
+    assert preprocess.call_count == 1
+    assert session.push(bytes(320)) == session.partial
+    assert preprocess.call_count == 1
+    session.finish()
+    assert preprocess.call_count == 2

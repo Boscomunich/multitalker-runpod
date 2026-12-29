@@ -3,8 +3,8 @@ import struct
 
 import pytest
 
-from inference import normalize_segments
-from streaming_audio import PCMFeatureBuffer
+from multitalker.inference import normalize_segments
+from multitalker.streaming_audio import PCMFeatureBuffer
 
 
 def test_nemo_seglst_words_and_flat_output_are_preserved():
